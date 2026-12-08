@@ -475,6 +475,7 @@ func getIfs(cfg config, cmdPrefix string) (macs map[string]*exports.Iface, macsE
 	if err != nil {
 		return macs, macsExist, err
 	}
+	gnssChecked := make(map[string]string)
 	for _, aIfRaw := range aIPOut {
 		if aIfRaw.LinkType == "loopback" ||
 			(aIfRaw.Linkinfo.InfoKind != "" && !cfg.AllIFs) {
@@ -498,7 +499,7 @@ func getIfs(cfg config, cmdPrefix string) (macs map[string]*exports.Iface, macsE
 		}
 		ptpCaps.HasPtpPins = hasPtpPins(aIfRaw.Ifname, ptpCaps.PhcIndex, hostPrefix)
 		pciBusAddr := address.Device + "." + address.Function
-		ptpCaps.GnssDevice = getGnssDevice(aIfRaw.Ifname, pciBusAddr, hostPrefix)
+		ptpCaps.GnssDevice = getGnssDevice(aIfRaw.Ifname, pciBusAddr, hostPrefix, gnssChecked)
 		aIface := exports.Iface{
 			IfName:      aIfRaw.Ifname,
 			IfMac:       exports.Mac{Data: strings.ToUpper(aIfRaw.Address)},
@@ -638,7 +639,16 @@ func hasPtpPins(ifaceName string, phcIndex int, hostPrefix string) bool {
 	return listErr == nil && strings.TrimSpace(listOut) != ""
 }
 
-func getGnssDevice(ifaceName, pciBusAddr, hostPrefix string) string {
+// gnssScanWindow bounds how long checkGNRMC waits for a fix sentence; real
+// receivers emit NMEA at 1 Hz, so a couple of sentences fit in the window.
+const gnssScanWindow = 3 * time.Second
+
+// getGnssDevice returns the GNSS device serving ifaceName. Both sysfs paths
+// can list the same device and sibling interfaces can share one, so checked
+// memoizes results per discovery run and each device is probed at most once.
+// A device that failed its scan is not retried for a later interface: the
+// result is a per-run snapshot, and later candidates are still tried.
+func getGnssDevice(ifaceName, pciBusAddr, hostPrefix string, checked map[string]string) string {
 	paths := []string{
 		fmt.Sprintf("%s/sys/class/net/%s/device/gnss", hostPrefix, ifaceName),
 		fmt.Sprintf("%s/sys/bus/pci/devices/%s/gnss", hostPrefix, pciBusAddr),
@@ -650,7 +660,19 @@ func getGnssDevice(ifaceName, pciBusAddr, hostPrefix string) string {
 			continue
 		}
 		for _, dev := range strings.Split(strings.TrimSpace(stdout), "\n") {
-			if dev != "" && checkGNRMC(dev, hostPrefix) {
+			dev = strings.TrimSpace(dev)
+			if dev == "" {
+				continue
+			}
+			if res, ok := checked[dev]; ok {
+				if res != "" {
+					return res
+				}
+				continue
+			}
+			checked[dev] = ""
+			if checkGNRMC(dev, hostPrefix) {
+				checked[dev] = dev
 				return dev
 			}
 		}
@@ -659,13 +681,8 @@ func getGnssDevice(ifaceName, pciBusAddr, hostPrefix string) string {
 }
 
 // checkGNRMC reports whether the GNSS device emits a GNRMC sentence with a
-// valid fix. The receiver can interleave UBX binary records with NMEA output, so
-// the check scans a short bounded window of the stream instead of the first line.
+// valid fix within the scan window.
 func checkGNRMC(deviceName, hostPrefix string) bool {
 	devPath := fmt.Sprintf("%s/dev/%s", hostPrefix, strings.TrimSpace(deviceName))
-	stdout, _, err := runLocalCommand(gnss.GNRMCSentenceCommand(devPath))
-	if err != nil {
-		return false
-	}
-	return gnss.HasValidFix(stdout)
+	return gnss.WaitForValidFix(devPath, gnssScanWindow)
 }
